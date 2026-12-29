@@ -223,4 +223,5 @@ class PTXRenderer(Renderer):
     return self.render_kernel(kernel, name, bufs, c.items(), uops)
 
   def supported_dtypes(self): return {d for d in super().supported_dtypes()
-                                      if (d != dtypes.half or int(self.target.arch[3:].rstrip('af')) >= 53) and d not in dtypes.fp8s+(dtypes.bfloat16,)}
+                                      if (d != dtypes.half or int(self.target.arch[3:].rstrip('af')) >= 53)
+                                      and d not in dtypes.fp8s+(dtypes.bfloat16,)}

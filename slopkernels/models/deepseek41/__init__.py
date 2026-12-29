@@ -5,10 +5,12 @@ from tinygrad import Tensor, TinyJit, UOp, dtypes
 from tinygrad.helpers import ceildiv, prod, round_up, unwrap
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import GGUFPackedTable, find_packed
+from tinygrad.engine.jit import _TinyJit
 from tinygrad.llm.runner import LLMRunner
 from tinygrad.uop.ops import Ops
 from slopkernels import get as get_kernel
-from slopkernels.models.deepseek41 import kernels as DK
+from slopkernels.models.deepseek41 import kernels as DK, cuda_kernels as CK
+from slopkernels.src.amd_gguf import IQ1_S, Q6_K, Q8_0, Q5_K, IQ2_XXS
 from slopkernels.models.helpers import embed, make_lin, packed_weights, prefill_sizes, sample
 from slopkernels.specs.deepseek41 import DeepSeek41Config, apply_rope_last, ple_hash_ids, yarn_rope_freqs
 from slopkernels.specs.ops import rmsnorm
@@ -37,11 +39,67 @@ def _swiglu(gate:Tensor, up:Tensor, limit:float|None) -> Tensor:
   if limit is not None and limit > 0: gate, up = gate.clamp(max_=limit), up.clamp(-limit, limit)
   return gate * gate.sigmoid().contiguous() * up
 
+class _DeepSeek41Runner(LLMRunner):
+  def __init__(self, *args, yoco_prod:dict[int, _TinyJit]|None=None, yoco_tail:dict[int, _TinyJit]|None=None,
+               yoco_replay:int=0, yoco_sw:int=0, **kwargs):
+    super().__init__(*args, **kwargs)
+    self._yoco_prod, self._yoco_tail = yoco_prod or {}, yoco_tail or {}
+    self._yoco_replay, self._yoco_sw = yoco_replay, yoco_sw
+
+  def generate(self, tokens:list[int], chunk_size:int|None=None, temperature:float=0.0):
+    if not self._yoco_prod:
+      yield from super().generate(tokens, chunk_size=chunk_size, temperature=temperature)
+      return
+    max_cs = self._buckets[-1] if self._buckets else 1
+    chunk_size = min(chunk_size, max_cs) if chunk_size is not None else max_cs
+    v_start_pos = UOp.variable("start_pos", 0, self.max_context - 1)
+    v_sp_tail = UOp.variable("start_pos_tail", 0, self.max_context - 1)
+    v_toks = {cs: UOp.variable("toks", 1, cs) for cs in self._buckets}
+    temp = Tensor([temperature])
+    start_pos = self.get_start_pos(tokens)
+    self._cached_tokens = [] if self.recurrent else self._cached_tokens[:start_pos]
+    if start_pos == 0: self._ring_hwm = 0
+    out, prompt_len = None, len(tokens)
+    while len(tokens) < self.max_context:
+      n_toks = min(chunk_size, len(tokens) - start_pos)
+      prefill = n_toks > 1 or (start_pos < prompt_len and chunk_size > 1 and not self._caches)
+      cs = next((c for c in self._buckets if c >= n_toks), max_cs) if prefill else 1
+      for write in self.ple_writes: write(tokens, start_pos, n_toks, max_cs)
+      rem_after = prompt_len - (start_pos + n_toks)
+      if prefill and n_toks == cs and rem_after >= self._yoco_replay and cs in self._yoco_prod:
+        inp = Tensor([tokens[start_pos:start_pos + cs]], dtype="int32")
+        self._ring_hwm = max(self._ring_hwm, start_pos + cs)
+        self._yoco_prod[cs](inp, v_start_pos.bind(start_pos)).realize()
+        start_pos += cs
+        continue
+      if prefill and n_toks == cs and 0 <= rem_after < self._yoco_replay and cs in self._yoco_tail:
+        inp = Tensor([tokens[start_pos:start_pos + cs]], dtype="int32")
+        self._ring_hwm = max(self._ring_hwm, start_pos + cs)
+        out = self._yoco_tail[cs](inp, temp, v_start_pos.bind(start_pos), v_sp_tail.bind(start_pos + cs - self._yoco_replay)).realize()
+        start_pos += cs
+        if start_pos < len(tokens): continue
+        step = [int(out.item())]
+      else:
+        if out is None or start_pos < prompt_len:
+          inp = Tensor([tokens[start_pos:start_pos + n_toks] + [0] * (cs - n_toks)], dtype="int32")
+          if cs > 1: inp = inp[:, :v_toks[cs].bind(n_toks)]
+        else: inp = out
+        self._ring_hwm = max(self._ring_hwm, start_pos + n_toks)
+        out = self(inp, (v_start_pos.bind(start_pos),), temp).realize()
+        start_pos += n_toks
+        if start_pos < len(tokens): continue
+        step = [int(out.item())]
+      for tok in step:
+        tokens.append(tok)
+        self._cached_tokens = tokens[:-1]
+        yield tok
+
 def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None,
           ple_entry:tuple[Tensor, tuple[int, ...], int]|None=None) -> LLMRunner:
   c, dev = DeepSeek41Config.from_kv(kv, weights, max_context), weights["token_embd.weight"].device
-  arch = unwrap(ops.amd_target(dev))[0]
-  is_cdna = arch == 9
+  amd_t, cuda_t = ops.amd_target(dev), ops.cuda_target(dev)
+  is_cdna = amd_t is not None and amd_t[0] == 9
+  is_cuda_bw = cuda_t is not None and cuda_t >= (10, 0)
   weights = {k: v for k, v in weights.items() if not k.startswith(("nextn.", "dspark.")) and not k.endswith("exp_probs_b_vl.bias")
              and (not k.startswith("blk.") or int(k.split(".")[1]) < c.n_blk)}
   ndev, sharded = (len(dev), True) if isinstance(dev, tuple) else (1, False)
@@ -53,7 +111,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   # CDNA3 uses O(S+K_sel) sparse MFMA attention + fused MFMA indexer scores -> large prefill chunks fit easily at 64k.
   default_cs: tuple[int, ...] = ((64, 256) if c.max_context > 262144 else (64, 256, 1024, 2048) if c.max_context >= 2048
                                  else (64, 256, 1024) if c.max_context >= 1024
-                                 else (64, 256) if c.max_context >= 512 else (32,) if c.max_context >= 32 else ()) if is_cdna else (
+                                 else (64, 256) if c.max_context >= 512 else (32,) if c.max_context >= 32 else ()) if (is_cdna or is_cuda_bw) else (
     (32,) if c.max_context >= 32 else ())
   cs_list, _, _ = prefill_sizes(c.max_context, chunk_sizes if chunk_sizes is not None else default_cs)
   max_cs = max(cs_list, default=1)
@@ -75,9 +133,19 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       return Tensor(w.uop.src[0]).contiguous(), 1
     return w, 0
 
-  def _qdec_single(p:tuple[int, Tensor, int, int, int|None], x:Tensor) -> Tensor|None:
+  def _q8_cu(x:Tensor, rows:int, in_loc:int) -> tuple[Tensor, Tensor]:
+    xq, xds = ops.run_uop(CK.cuda_quant_q8_1(rows, in_loc, x.dtype), (_alloc((rows, in_loc // 32, 8), dtypes.uint32), _alloc((rows, in_loc // 32, 2), dtypes.float32)), x.contiguous())
+    return xq, xds
+
+  def _qdec_single(p:tuple[int, Tensor, int, int, int|None], x:Tensor, q8:tuple[Tensor, Tensor]|None=None) -> Tensor|None:
     qt, raw, in_f, out_f, w_ax = p
-    if not is_cdna or int(x.max_shape[1]) != 1 or in_f % 32 != 0: return None
+    if int(x.max_shape[1]) != 1 or in_f % 32 != 0: return None
+    if is_cuda_bw and not sharded and qt in CK.CUDA_DP4A_QUANTS and (qt == Q8_0 or in_f % 256 == 0):
+      rb = int(prod(int(d) for d in raw.uop.max_shard_shape))
+      xq, xds = q8 if q8 is not None else _q8_cu(x.reshape(1, in_f), 1, in_f)
+      (o,) = ops.run_uop(CK.cuda_dp4a_gemv_dec(out_f, in_f, qt, rb), (_alloc((1, 1, out_f)),), raw, xq, xds, luts[qt])
+      return o
+    if not is_cdna: return None
     in_loc = in_f // (ndev if w_ax == 1 else 1)
     out_loc = out_f // (ndev if w_ax == 0 else 1)
     if in_loc % 32 != 0: return None
@@ -90,7 +158,21 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     (o,) = ops.run_uop(k_q, (_alloc((1, 1, out_loc), ax=2 if w_ax == 0 else None),), raw, x_in, luts[qt])
     return o
 
-  def _lin(key:str, x:Tensor, valid_tokens:int|UOp|None=None) -> Tensor:
+  def _lin(key:str, x:Tensor, valid_tokens:int|UOp|None=None, q8:tuple[Tensor, Tensor]|None=None) -> Tensor:
+    if is_cuda_bw and not sharded and x.ndim == 3 and int(x.shape[0]) == 1:
+      T_pad = int(x.max_shape[1])
+      if T_pad == 1:
+        if (p := packed.get(key)) is not None and (o := _qdec_single(p, x, q8=q8)) is not None: return o
+      elif (p := packed.get(key)) is not None and p[0] in (Q5_K, Q6_K, Q8_0) and T_pad >= 16 and T_pad % 16 == 0 and p[4] is None:
+        qt, raw, in_f, out_f, _ = p
+        if (qt == Q8_0 and in_f % 32 == 0 and out_f % 32 == 0) or (qt in (Q5_K, Q6_K) and in_f % 256 == 0 and out_f % 32 == 0):
+          rb = int(prod(int(d) for d in raw.uop.max_shard_shape))
+          tm = 4 if T_pad % 64 == 0 else (2 if T_pad % 32 == 0 else 1)
+          xq, xds = q8 if q8 is not None else _q8_cu(x.reshape(T_pad, in_f), T_pad, in_f)
+          ku = (CK.cuda_q6k_i8_mma(out_f, in_f, rb, T_pad, tm=tm) if qt == Q6_K
+                else CK.cuda_q5k_i8_mma(out_f, in_f, rb, T_pad, tm=tm) if qt == Q5_K
+                else CK.cuda_q8_0_i8_mma(out_f, in_f, rb, T_pad, tm=tm))
+          return ops.run_uop(ku, (_alloc((1, T_pad, out_f)),), raw, xq, xds)[0]
     if is_cdna and x.ndim == 3 and int(x.shape[0]) == 1:
       T_pad = int(x.max_shape[1])
       if T_pad == 1:
@@ -112,6 +194,18 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
 
   def _lin_g(key:str, x:Tensor, groups:int, T_pad:int, valid_tokens:int|UOp|None=None) -> Tensor:
     if (p := packed.get(key)) is not None:
+      if is_cuda_bw and not sharded and p[4] is None and p[0] in CK.CUDA_DP4A_QUANTS:
+        rb = int(prod(int(d) for d in p[1].uop.max_shard_shape))
+        if T_pad == 1 and (p[0] == Q8_0 or p[2] % 256 == 0):
+          xq, xds = _q8_cu(x.reshape(groups, p[2]), groups, p[2])
+          (o,) = ops.run_uop(CK.cuda_dp4a_gemv_dec(p[3], p[2], p[0], rb, groups=groups), (_alloc((1, 1, groups, p[3] // groups)),), p[1], xq, xds, luts[p[0]])
+          return o
+        if T_pad >= 16 and T_pad % 16 == 0 and p[0] in (Q5_K, Q6_K) and p[2] % 256 == 0 and (p[3] // groups) % 32 == 0:
+          tm = 4 if T_pad % 64 == 0 else (2 if T_pad % 32 == 0 else 1)
+          xq, xds = _q8_cu(x.reshape(T_pad * groups, p[2]), T_pad * groups, p[2])
+          ku_g = CK.cuda_q6k_i8_mma(p[3], p[2], rb, T_pad, groups=groups, tm=tm) if p[0] == Q6_K else CK.cuda_q5k_i8_mma(p[3], p[2], rb, T_pad, groups=groups, tm=tm)
+          (o,) = ops.run_uop(ku_g, (_alloc((1, T_pad, p[3])),), p[1], xq, xds)
+          return o.reshape(1, T_pad, groups, p[3] // groups)
       if is_cdna and T_pad == 1 and p[2] % 32 == 0 and (p[4] is None or (p[4] == 0 and groups % ndev == 0)):
         g_loc = groups // (ndev if p[4] == 0 else 1)
         out_loc = p[3] // (ndev if p[4] == 0 else 1)
@@ -146,6 +240,41 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     return (x.unsqueeze(-2) @ w.reshape(groups, -1, int(w.shape[1])).transpose(-1, -2)).squeeze(-2)
 
   def _moe_pf(kg:str, ku:str, kd:str, sel:Tensor, probs:Tensor, h:Tensor, T:int|UOp, T_pad:int) -> tuple[Tensor, bool]|None:
+    if is_cuda_bw and not sharded and T_pad >= 16:
+      mpg, mpu, mpd = moe_packed.get(kg), moe_packed.get(ku), moe_packed.get(kd)
+      if mpg is not None and mpu is not None and mpd is not None and mpg[0] == mpu[0] and mpg[0] in (IQ1_S, IQ2_XXS) and mpd[0] in (IQ1_S, IQ2_XXS):
+        wg, wd = weights[kg], weights[kd]
+        n_e, out_g, in_g = int(wg.shape[0]), int(wg.shape[1]), int(wg.shape[2])
+        out_d, in_d = int(wd.shape[1]), int(wd.shape[2])
+        if in_g % 256 == 0 and out_g % 32 == 0 and in_d % 256 == 0 and out_d % 32 == 0:
+          K = int(sel.shape[-1])
+          m_tot = T_pad * K
+          bm = 64
+          mt = m_tot // bm + n_e
+          vtok_t = Tensor([m_tot], dtype=dtypes.int32, device=dev) if isinstance(T, int) else (Tensor(T, dtype=dtypes.int32, device=dev) * K).reshape(1)
+          t_e, t_o, t_c, order, nt_p = ops.run_uop(
+            CK.cuda_moe_build_tiles(n_e, m_tot, mt, bm),
+            (_alloc((mt,), dtypes.int32), _alloc((mt,), dtypes.int32), _alloc((mt,), dtypes.int32), _alloc((m_tot,), dtypes.int32), _alloc((1,), dtypes.int32)),
+            sel.cast(dtypes.int32).flatten().contiguous(), vtok_t)
+          xh_q, xh_ds = _q8_cu(h.reshape(T_pad, in_g), T_pad, in_g)
+          rbg = int(prod(int(d) for d in mpg[1].uop.max_shard_shape))
+          rbd = int(prod(int(d) for d in mpd[1].uop.max_shard_shape))
+          if mpg[0] == IQ1_S:
+            xh_q_k = xh_q.unsqueeze(1).expand(T_pad, K, in_g // 32, 8).reshape(m_tot, in_g // 32, 8).contiguous()
+            xh_ds_k = xh_ds.unsqueeze(1).expand(T_pad, K, in_g // 32, 2).reshape(m_tot, in_g // 32, 2).contiguous()
+            (xm,) = ops.run_uop(CK.cuda_moe_iq1s_i8_mma(out_g, in_g, rbg, n_e, m_tot, mt, dual_swiglu=1, limit=sw_lim),
+                                (_alloc((m_tot, out_g)),), mpg[1], mpu[1], xh_q_k, xh_ds_k, t_e, t_o, t_c, order, luts[IQ1_S], nt_p)
+          else:
+            (xm,) = ops.run_uop(CK.cuda_moe_iq2xxs_i8_mma(out_g, in_g, rbg, n_e, m_tot, mt, T_pad, dual_swiglu=1, limit=sw_lim),
+                                (_alloc((m_tot, out_g)),), mpg[1], mpu[1], xh_q, xh_ds, luts[IQ2_XXS], order, t_e, t_o, t_c, nt_p, Tensor([K], dtype=dtypes.int32, device=dev))
+          xm_q, xm_ds = _q8_cu(xm, m_tot, in_d)
+          if mpd[0] == IQ1_S:
+            (xd,) = ops.run_uop(CK.cuda_moe_iq1s_i8_mma(out_d, in_d, rbd, n_e, m_tot, mt, dual_swiglu=0),
+                                (_alloc((m_tot, out_d)),), mpd[1], xm_q, xm_ds, t_e, t_o, t_c, order, luts[IQ1_S], nt_p)
+          else:
+            (xd,) = ops.run_uop(CK.cuda_moe_iq2xxs_i8_mma(out_d, in_d, rbd, n_e, m_tot, mt, m_tot, dual_swiglu=0),
+                                (_alloc((m_tot, out_d)),), mpd[1], xm_q, xm_ds, luts[IQ2_XXS], order, t_e, t_o, t_c, nt_p, Tensor([1], dtype=dtypes.int32, device=dev))
+          return xd.reshape(1, T_pad, K, out_d), False
     if not is_cdna or T_pad < 16: return None
     mpg, mpu, mpd = moe_packed.get(kg), moe_packed.get(ku), moe_packed.get(kd)
     if mpg is None or mpu is None or mpd is None or mpg[0] != mpu[0]: return None
@@ -184,6 +313,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     return xd.reshape(1, T_pad, K, out_d), False
 
   def _dual_shexp_dec(k0:str, k1:str, h:Tensor) -> Tensor|None:
+    if is_cuda_bw and not sharded and int(h.max_shape[1]) == 1:
+      p0, p1 = packed.get(k0), packed.get(k1)
+      if p0 is not None and p1 is not None and p0[0] == p1[0] and p0[0] in CK.CUDA_DP4A_QUANTS and p0[4] is None and p1[4] is None and p0[2] == D and p0[3] == p1[3] and (p0[0] == Q8_0 or D % 256 == 0):
+        rb = int(prod(int(d) for d in p0[1].uop.max_shard_shape))
+        xq, xds = _q8_cu(h.reshape(1, D), 1, D)
+        return ops.run_uop(CK.cuda_dp4a_gemv_dec(p0[3], D, p0[0], rb, dual_swiglu=1, limit=sw_lim), (_alloc((1, 1, p0[3])),), p0[1], p1[1], xq, xds, luts[p0[0]])[0]
     if not is_cdna or int(h.max_shape[1]) != 1: return None
     p0, p1 = packed.get(k0), packed.get(k1)
     if p0 is None or p1 is None or p0[0] != p1[0] or p0[4] is not None or p1[4] is not None or p0[2] != D or D % 32 != 0 or p0[3] != p1[3]:
@@ -193,6 +328,18 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     return ops.run_uop(kd, (_alloc((1, 1, p0[3])),), p0[1], p1[1], h.float().reshape(1, D).contiguous(), luts[p0[0]])[0]
 
   def _dual_moe_dec(k0:str, k1:str, sel:Tensor, h:Tensor) -> Tensor|None:
+    if is_cuda_bw and not sharded and int(h.max_shape[1]) == 1:
+      mp0, mp1 = moe_packed.get(k0), moe_packed.get(k1)
+      if mp0 is not None and mp1 is not None and mp0[0] == mp1[0] and mp0[0] in CK.CUDA_DP4A_QUANTS:
+        w0 = weights[k0]
+        n_e, out_e, in_e = int(w0.shape[0]), int(w0.shape[1]), int(w0.shape[2])
+        if mp0[0] == Q8_0 or in_e % 256 == 0:
+          rb = int(prod(int(d) for d in mp0[1].uop.max_shard_shape))
+          K = int(sel.shape[-1])
+          xq, xds = _q8_cu(h.reshape(1, in_e), 1, in_e)
+          kd = CK.cuda_dp4a_gemv_dec(out_e, in_e, mp0[0], rb, k_slots=K, use_sel=1, local_experts=n_e, x_share=K, dual_swiglu=1, limit=sw_lim)
+          (o,) = ops.run_uop(kd, (_alloc((1, 1, K, out_e)),), mp0[1], mp1[1], xq, xds, sel.cast(dtypes.int32).flatten(), luts[mp0[0]])
+          return o
     if not is_cdna or int(h.max_shape[1]) != 1: return None
     mp0, mp1 = moe_packed.get(k0), moe_packed.get(k1)
     if mp0 is None or mp1 is None or mp0[0] != mp1[0]: return None
@@ -211,6 +358,18 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     return o.reshape((ndev, 1, 1, K, out_e) if ep else (1, 1, K, out_e))
 
   def _moe_down_dec(key:str, sel:Tensor, x_mid:Tensor) -> Tensor|None:
+    if is_cuda_bw and not sharded and int(sel.max_shape[1]) == 1:
+      mp = moe_packed.get(key)
+      if mp is not None and mp[0] in CK.CUDA_DP4A_QUANTS:
+        w = weights[key]
+        n_e, out_e, in_e = int(w.shape[0]), int(w.shape[1]), int(w.shape[2])
+        if mp[0] == Q8_0 or in_e % 256 == 0:
+          rb = int(prod(int(d) for d in mp[1].uop.max_shard_shape))
+          K = int(sel.shape[-1])
+          xq, xds = _q8_cu(x_mid.reshape(K, in_e), K, in_e)
+          kd = CK.cuda_dp4a_gemv_dec(out_e, in_e, mp[0], rb, k_slots=K, use_sel=1, local_experts=n_e, x_share=1)
+          (o,) = ops.run_uop(kd, (_alloc((1, 1, K, out_e)),), mp[1], xq, xds, sel.cast(dtypes.int32).flatten(), luts[mp[0]])
+          return o
     if not is_cdna or int(sel.max_shape[1]) != 1: return None
     mp = moe_packed.get(key)
     if mp is None: return None
@@ -235,6 +394,14 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
 
   def _comp_attn(q:Tensor, kw:Tensor, kp:Tensor|None, p_idx:Tensor|None, sinks:Tensor, frq:Tensor,
                  pos:int|UOp, T:int|UOp, T_pad:int, ratio:int) -> Tensor|None:
+    if is_cuda_bw and not sharded and h_loc % 8 == 0 and c.head_dim % 32 == 0 and c.rope_dim % 2 == 0:
+      use_idx = ratio > 0 and p_idx is not None
+      kp_in = kw if kp is None else kp
+      p_in = p_idx.contiguous() if use_idx and p_idx is not None else Tensor.zeros(1, 1, T_pad, 1, dtype=dtypes.int32, device=dev)
+      k_ca = CK.cuda_comp_attn(h_loc, c.head_dim, T_pad, S, int(kw.shape[1]), int(kp_in.shape[1]), int(p_in.shape[-1]),
+                               ratio, int(use_idx), int(frq.shape[0]), c.rope_dim, q.dtype)
+      (o,) = ops.run_uop(k_ca, (_alloc((1, T_pad, h_loc, c.head_dim)),), q.contiguous(), kw, kp_in, p_in, sinks, frq, pos, T)
+      return o
     if (not is_cdna or h_loc < 16 or h_loc % 16 != 0 or c.head_dim % 64 != 0
         or not (64 <= c.head_dim <= 1024) or c.rope_dim % 4 != 0): return None
     if T_pad == 1:
@@ -296,12 +463,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
 
   def _hc(xs:Tensor, prefix:str, T:int|UOp, T_pad:int) -> tuple[Tensor, Tensor, Tensor]:
     fn_k, b, s = prefix + "fn.weight", weights[prefix + "base.weight"], weights[prefix + "scale.weight"]
-    if use_hc_cdna:
+    if use_hc_cdna or (is_cuda_bw and C_hc == 4 and D % 4 == 0):
       x_flat = xs.reshape(1, T_pad, C_hc * D)
       mix = _lin(fn_k, x_flat, T)
       b_w, rb = _unview_w(b)
       s_w, rs = _unview_w(s)
-      k_hc = DK.cdna_hc_coeffs(D, T_pad, c.hc_sinkhorn_iters, c.hc_eps, c.norm_eps, rb, rs, mix.dtype, x_flat.dtype, b_w.dtype, s_w.dtype)
+      k_hc = (DK.cdna_hc_coeffs if use_hc_cdna else CK.cuda_hc_coeffs)(D, T_pad, c.hc_sinkhorn_iters, c.hc_eps, c.norm_eps, rb, rs, mix.dtype, x_flat.dtype, b_w.dtype, s_w.dtype)
       own, post, comb = ops.run_uop(k_hc, (_alloc((1, T_pad, C_hc)), _alloc((1, T_pad, C_hc)), _alloc((1, T_pad, C_hc, C_hc))),
                                     mix.contiguous(), x_flat, b_w, s_w, T)
       return own, post, comb
@@ -324,11 +491,22 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       return ops.run_uop(k_n, (_alloc((1, T_pad, D_n), out_dt),), x_in.contiguous(), ww, T)[0]
     return rmsnorm(x_in, w, c.norm_eps).cast(out_dt)
 
-  def _step(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
+  last_kv_src = c.kv_source_layers[-1] if c.kv_source_layers else -1
+  can_yoco = ((is_cdna or is_cuda_bw) and 0 <= last_kv_src < c.n_blk - 1
+              and all(li <= last_kv_src for li in c.ple_layers)
+              and all(c.compress_ratios[i] in (0, c.compress_ratios[last_kv_src]) for i in range(last_kv_src + 1, c.n_blk)))
+  yoco_replay = round_up(S + 1, 32) if S >= 32 else round_up(S + 1, 16)
+
+  def _step(tokens:Tensor, temperature:Tensor, start_pos:int|UOp, yoco_mode:int=0, yoco_tail:int=0,
+            yoco_sp_tail:int|UOp|None=None) -> Tensor:
     T, T_pad = tokens.shape[1], int(tokens.max_shape[1])
     symbolic = isinstance(T, UOp)
     t_in = (tokens.pad_to((1, T_pad)) if symbolic else tokens).to(dev)
-    x0 = embed(weights["token_embd.weight"], t_in).float()
+    if is_cuda_bw and not sharded and (pe := packed.get("token_embd.weight")) is not None and pe[0] == Q6_K and pe[4] is None and D % 256 == 0:
+      rb_e = int(prod(int(d) for d in pe[1].uop.max_shard_shape))
+      x0 = ops.run_uop(CK.cuda_embed_q6k(pe[3], D, T_pad, rb_e), (_alloc((1, T_pad, D)),), pe[1], t_in.cast(dtypes.int32).contiguous())[0]
+    else:
+      x0 = embed(weights["token_embd.weight"], t_in).float()
     pos = start_pos
     initial = Tensor(pos).eq(0)
 
@@ -406,6 +584,19 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
           ik_roped = apply_rope_last(ik_raw.unsqueeze(1), freqs_pad).squeeze(1)
           index_k = _update_1d(idx_k_caches[i], ik_roped[:, :T] if symbolic else ik_roped, pos)
         picked_idx, picked_mask, cand = None, None, None
+        if yoco_mode == 1 and i == last_kv_src:
+          assert pools is not None and index_k is not None
+          return (pools[:, :1, :1].sum() + index_k[:, :1, :1].sum()).cast(dtypes.int32).to(tokens.device)
+        if yoco_mode == 2 and i == last_kv_src and 0 < yoco_tail < T_pad and not symbolic:
+          sl0 = T_pad - yoco_tail
+          x, h = x[:, sl0:].contiguous(), h[:, sl0:].contiguous()
+          if pre is not None and pre.ndim >= 2 and int(pre.max_shape[1]) == T_pad: pre = pre[:, sl0:].contiguous()
+          if post is not None and post.ndim >= 2 and int(post.max_shape[1]) == T_pad: post = post[:, sl0:].contiguous()
+          if comb is not None and comb.ndim >= 2 and int(comb.max_shape[1]) == T_pad: comb = comb[:, sl0:].contiguous()
+          pos = yoco_sp_tail if yoco_sp_tail is not None else (pos + sl0)
+          T, T_pad = yoco_tail, yoco_tail
+          q_pos = Tensor(pos).reshape(1, 1, 1, 1) + Tensor.arange(T_pad).to(dev).reshape(1, 1, T_pad, 1)
+          freqs_pad = frq[(Tensor(pos) + Tensor.arange(T_pad).to(dev)).clamp(max_=flen - 1)]
       elif not r:
         picked_idx, picked_mask, cand = None, None, None
 
@@ -427,18 +618,31 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
           scores = (sc * wp).sum(2).unsqueeze(1)
           scores = ((Tensor.arange(n_p).to(dev) + 1) * r <= q_pos + 1).where(scores, -math.inf)
           if cand is not None: scores = cand.where(scores, -math.inf)
-        if n_p <= (1 << 20) and (p_i := ops.topk_indices(scores, c.indexer_top_k)) is not None:
+        if is_cuda_bw and n_p <= 16384:
+          k_tk = CK.cuda_topk_indices(T_pad, n_p, min(c.indexer_top_k, n_p))
+          (p_i,) = ops.run_uop(k_tk, (_alloc((T_pad * min(c.indexer_top_k, n_p),), dtypes.int32),), scores.reshape(T_pad * n_p).contiguous())
+          picked_idx = p_i.reshape(1, 1, T_pad, min(c.indexer_top_k, n_p))
+          picked_mask = None
+        elif n_p <= (1 << 20) and (p_i := ops.topk_indices(scores, c.indexer_top_k)) is not None:
           picked_idx = p_i
           picked_mask = None if is_cdna else _idx_to_bool_scatter(p_i, n_p)
         else:
-          picked_idx = None
-          picked_mask = scores.zeros_like(dtype=dtypes.bool).scatter(-1, scores.topk(min(c.indexer_top_k, n_p))[1], True) & (scores > -math.inf)
+          tk_v, tk_i = scores.topk(min(c.indexer_top_k, n_p))
+          if is_cuda_bw:
+            picked_idx = (tk_v > -math.inf).where(tk_i.cast(dtypes.int32), -1)
+            picked_mask = None
+          else:
+            picked_idx = None
+            picked_mask = scores.zeros_like(dtype=dtypes.bool).scatter(-1, tk_i, True) & (scores > -math.inf)
         if i == c.cand_source_layer and c.cand_top_k_blocks > 0 and ceildiv(n_p, c.cand_block_size) > c.cand_top_k_blocks:
           bs, tkb = c.cand_block_size, c.cand_top_k_blocks
           blocks = scores.pad((0, -n_p % bs), value=-math.inf).reshape(1, 1, T_pad, -1, bs).max(-1)
           nb = int(blocks.shape[-1])
           blocks = (Tensor.arange(nb).to(dev) == ((q_pos + 1) // r - 1) // bs).where(math.inf, blocks)
-          if nb <= (1 << 20) and (cb := ops.topk_indices(blocks, min(tkb, nb))) is not None:
+          if is_cuda_bw and nb <= 16384:
+            (cb_raw,) = ops.run_uop(CK.cuda_topk_indices(T_pad, nb, min(tkb, nb)), (_alloc((T_pad * min(tkb, nb),), dtypes.int32),), blocks.reshape(T_pad * nb).contiguous())
+            cand = _idx_to_bool_scatter(cb_raw.reshape(1, 1, T_pad, min(tkb, nb)), nb).repeat_interleave(bs, dim=-1)[..., :n_p]
+          elif nb <= (1 << 20) and (cb := ops.topk_indices(blocks, min(tkb, nb))) is not None:
             if is_cdna:
               k_cs = DK.cdna_cand_scatter(T_pad, n_p, bs, min(tkb, nb))
               (cand,) = ops.run_uop(k_cs, (_alloc((1, 1, T_pad, n_p), dtypes.bool),), cb.cast(dtypes.int32).contiguous(), T)
@@ -493,9 +697,9 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
 
       r_lg = _lin(p + "ffn_gate_inp.weight", h, T)
       b_exp = weights[p + "exp_probs_b.bias"]
-      if is_cdna and c.norm_topk_prob and 1 <= c.num_experts_per_tok <= min(16, c.num_experts):
+      if (is_cdna or is_cuda_bw) and c.norm_topk_prob and 1 <= c.num_experts_per_tok <= min(16, c.num_experts):
         b_w, rwb = _unview_w(b_exp)
-        k_rt = DK.moe_route_topk(c.num_experts, c.num_experts_per_tok, T_pad, c.routed_scaling_factor, r_lg.dtype, b_w.dtype, round_b=rwb)
+        k_rt = (DK.moe_route_topk if is_cdna else CK.cuda_moe_route_topk)(c.num_experts, c.num_experts_per_tok, T_pad, c.routed_scaling_factor, r_lg.dtype, b_w.dtype, round_b=rwb)
         sel, probs = ops.run_uop(k_rt, (_alloc((1, T_pad, c.num_experts_per_tok), dtypes.int32),
                                         _alloc((1, T_pad, c.num_experts_per_tok))), r_lg.contiguous(), b_w, T)
       else:
@@ -568,4 +772,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     pt.write(sp, ple_hash_ids(tokens, sp, n_toks, c, li), c.max_context + chunk_size)
 
   ple_writes: list[Callable] = [functools.partial(_write_ple, pt, li) for li, pt in enumerate(ple_tables.values())]
-  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, recurrent=True, caches=caches, ple_writes=ple_writes)
+  yoco_prod: dict[int, _TinyJit] = {}
+  yoco_tail_jits: dict[int, _TinyJit] = {}
+  if can_yoco:
+    for cs in cs_list:
+      if cs >= 32:
+        yoco_prod[cs] = TinyJit(lambda t, sp, _c=cs: _step(t, Tensor([0.0]), sp, yoco_mode=1))
+        if yoco_replay < cs:
+          yoco_tail_jits[cs] = TinyJit(lambda t, temp, sp, spt, _c=cs: _step(t, temp, sp, yoco_mode=2, yoco_tail=yoco_replay, yoco_sp_tail=spt))
+  return _DeepSeek41Runner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, recurrent=True, caches=caches, ple_writes=ple_writes, yoco_prod=yoco_prod, yoco_tail=yoco_tail_jits, yoco_replay=yoco_replay, yoco_sw=S)

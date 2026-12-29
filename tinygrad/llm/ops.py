@@ -18,6 +18,20 @@ def _amd_target_cached(device:str|tuple[str, ...]|None) -> tuple[int, ...]|None:
     return tuple(int(x) for x in t) if t is not None and t[0] in (9, 11, 12) and isinstance(Device[dev].renderer, HIPRenderer) else None
 
 def amd_target(device:str|tuple[str, ...]|None) -> tuple[int, ...]|None: return _amd_target_cached(device) if SLOP else None
+@functools.cache
+def _cuda_target_cached(device:str|tuple[str, ...]|None) -> tuple[int, ...]|None:
+  dev = device[0] if isinstance(device, tuple) else device
+  if dev is None or dev.split(":")[0] not in ("CUDA", "NV"): return None
+  with Context(ALLOW_DEVICE_USAGE=1):
+    t = getattr(Device[dev].renderer, "target", None)
+    arch = getattr(t, "arch", "") if t is not None else ""
+    if arch.startswith("sm_"):
+      d = "".join(ch for ch in arch[3:] if ch.isdigit())
+      if len(d) >= 2: return (int(d[:-1]), int(d[-1]))
+    return None
+
+def cuda_target(device:str|tuple[str, ...]|None) -> tuple[int, ...]|None: return _cuda_target_cached(device) if SLOP else None
+
 def amd_custom_kernels_supported(device:str|tuple[str, ...]|None) -> bool: return amd_target(device) is not None
 
 def _shard_shape(shape:tuple[int, ...], axis:int|None, ndev:int) -> tuple[int, ...]:

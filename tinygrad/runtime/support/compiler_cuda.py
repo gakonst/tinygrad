@@ -81,7 +81,11 @@ class PTXCompiler(Compiler):
     super().__init__(f"compile_{cache_key}_{self.arch}")
   def compile(self, src:str) -> bytes:
     ver = int(self.arch[3:].rstrip("af"))
+<<<<<<< ours
     v = "8.8" if 103 <= ver < 120 else ("8.7" if ver >= 120 else ("8.6" if ver >= 100 else ("7.8" if ver >= 89 else "7.5")))
+=======
+    v = "8.8" if ver >= 103 and ver < 120 else ("8.7" if ver >= 120 else ("8.6" if ver >= 100 else ("7.8" if ver >= 89 else "7.5")))
+>>>>>>> theirs
     return src.replace("TARGET", self.arch).replace("VERSION", v).encode()
   def disassemble(self, lib:bytes): cuda_disassemble(lib, self.arch, ptx=True)
 

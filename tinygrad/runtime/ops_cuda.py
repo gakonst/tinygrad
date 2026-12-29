@@ -108,11 +108,7 @@ class CUDADevice(Compiled):
 
   def get_arch(self, device_id:int) -> str:
     check(cuda.cuDeviceComputeCapability(ctypes.byref(major:=ctypes.c_int()), ctypes.byref(minor:=ctypes.c_int()), device_id))
-<<<<<<< ours
     return f"sm_{major.value}{minor.value}" + ("a" if major.value >= 9 else "")
-=======
-    return f"sm_{major.value}{minor.value}{'a' if major.value >= 9 else ''}"
->>>>>>> theirs
 
   @functools.cache
   def function(self, lib:bytes, name:str) -> bytes:

@@ -494,7 +494,7 @@ class CUDARenderer(CStyleLanguage):
     return super().render_kernel(function_name, kernel, bufs, uops, prefix=prefix)
 
   def supported_dtypes(self):
-    ver = int(self.target.arch[3:])
+    ver = int(self.target.arch[3:].rstrip('af'))
     return {d for d in super().supported_dtypes() if (d != dtypes.half or ver >= 53) and (d != dtypes.bfloat16 or ver >= 80)
             and (d not in dtypes.fp8_ocp or ver >= 89) and d not in dtypes.fp8_fnuz}
 

@@ -56,7 +56,7 @@ class NAKCompiler(Compiler):
   def warps_per_sm(arch): return 48 if arch in ("sm_86", "sm_87", "sm_89", "sm_120") else 64
   def __init__(self, arch):
     self.arch = arch
-    self.cc = mesa.nak_compiler_create(mesa.struct_nv_device_info(sm=int(arch[3:]), max_warps_per_mp=self.warps_per_sm(arch)))
+    self.cc = mesa.nak_compiler_create(mesa.struct_nv_device_info(sm=int(arch[3:].rstrip('af')), max_warps_per_mp=self.warps_per_sm(arch)))
     self.nir_options = bytes(mesa.nak_nir_options(self.cc).contents)
     super().__init__(f"compile_nak_{arch}")
 
